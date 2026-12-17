@@ -9,6 +9,8 @@ import time
 import io
 import ctypes
 import threading
+import queue
+import functools
 import numpy as np
 import cv2
 from collections import deque
@@ -21,7 +23,7 @@ from PyQt6.QtWebSockets import QWebSocket, QWebSocketHandshakeOptions
 from PyQt6.QtGui import QPixmap, QImage, QPainter, QColor, QPen, QPolygonF, QFont
 from PIL import Image, ImageDraw, ImageFont
 from lagcast_audio import AudioCard
-from lagcast_help import HelpDialog, save_setting, show_at_startup
+from lagcast_help import HelpDialog, VERSION, save_setting, show_at_startup
 
 try:
     import vlc as libvlc
@@ -109,16 +111,19 @@ def _crc8(value: int) -> int:
     return crc
 
 
-def make_marker_pixmap(t: float, frame: int) -> QPixmap:
+@functools.lru_cache(maxsize=None)
+def font(size, name="segoeui.ttf"):
+    try:
+        return ImageFont.truetype(name, size)
+    except OSError:
+        return ImageFont.load_default(size=size)
+
+
+def make_marker_pixmap(t: float, frame: int, overlay=None) -> QPixmap:
+    """overlay: None, or (average latency in s, lip sync offset in s or None) shown instead of the big text."""
     W = H = GEN_SIZE
     img  = Image.new("L", (W, H), 18)
     draw = ImageDraw.Draw(img)
-
-    def font(size, name="segoeui.ttf"):
-        try:
-            return ImageFont.truetype(name, size)
-        except OSError:
-            return ImageFont.load_default(size=size)
 
     def centred(y, text, f, fill):
         draw.text((W / 2, y), text, fill=fill, font=f, anchor="ma")
@@ -132,9 +137,10 @@ def make_marker_pixmap(t: float, frame: int) -> QPixmap:
 
     # Explanation for viewers
     big, small = font(23), font(19)
-    centred(209, "How long does it take for live video", big, 215)
-    centred(238, "to get from my camera, via a satellite", big, 215)
-    centred(267, "36,000 km away, back to my screen?", big, 215)
+    if overlay is None:
+        centred(209, "How long does it take for live video", big, 215)
+        centred(238, "to get from my camera, via a satellite", big, 215)
+        centred(267, "36,000 km away, back to my screen?", big, 215)
     centred(314, "The barcode contains the time, so my computer", small, 140)
     centred(339, "can measure the total delay: encoding, modulation,", small, 140)
     centred(364, "the trip through space, and decoding.", small, 140)
@@ -157,6 +163,27 @@ def make_marker_pixmap(t: float, frame: int) -> QPixmap:
     # Header text and branding, last because it is the only part in colour
     img  = img.convert("RGB")
     draw = ImageDraw.Draw(img)
+    if overlay is not None:
+        latency, lip = overlay
+        orange, green, grey = (255, 152, 0), (76, 175, 80), (150, 150, 150)
+        columns = [(W // 4, W // 2) if lip is not None else (W // 2, W)]
+        if lip is not None:
+            columns = [(W // 4, W // 2), (W * 3 // 4, W // 2)]
+
+        def column(x, label, value, color, vsize=66):
+            draw.text((x, 198), label, fill=grey, font=font(19, "segoeuib.ttf"), anchor="ma")
+            size = vsize
+            while size > 30 and draw.textlength(value, font=font(size, "segoeuib.ttf")) > W // 2 - 20:
+                size -= 2
+            draw.text((x, 224), value, fill=color, font=font(size, "segoeuib.ttf"), anchor="ma")
+
+        column(columns[0][0], "LATENCY", f"{latency:.2f} s", orange)
+        if lip is not None:
+            if abs(lip) < 0.05:
+                column(columns[1][0], "LIP SYNC", "In sync", green)
+            else:
+                value = f"{abs(lip):.2f} s" if abs(lip) >= 0.95 else f"{abs(lip) * 1000:.0f} ms"
+                column(columns[1][0], "LIP SYNC \u00b7 SOUND " + ("LATE" if lip > 0 else "EARLY"), value, orange)
     call = f"{CALLSIGN}  " if CALLSIGN else ""
     size = 31                               # smaller if a long callsign would run into LIVE
     while size > 16 and draw.textlength(app_name(), font=font(size, "segoeuib.ttf")) > W - 135:
@@ -173,9 +200,7 @@ def make_marker_pixmap(t: float, frame: int) -> QPixmap:
     draw.ellipse([W - 86, 25, W - 74, 37], fill=(244, 50, 45) if on else (110, 30, 28))
     draw.text((W - 66, 18), "LIVE", fill=(230, 230, 230), font=font(19, "segoeuib.ttf"))
 
-    buf = io.BytesIO()
-    img.save(buf, "PNG")
-    return QPixmap.fromImage(QImage.fromData(buf.getvalue()))
+    return QPixmap.fromImage(QImage(img.tobytes(), W, H, 3 * W, QImage.Format.Format_RGB888).copy())
 
 
 class MarkerReader:
@@ -276,6 +301,7 @@ class GeneratorPanel(QWidget):
     def __init__(self):
         super().__init__()
         self._frame = 0
+        self.overlay = lambda: None     # set by the main window: what to show instead of the big text
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -295,7 +321,7 @@ class GeneratorPanel(QWidget):
     def _tick(self):
         t = time.perf_counter()
         self._frame += 1
-        px = make_marker_pixmap(t, self._frame)
+        px = make_marker_pixmap(t, self._frame, self.overlay())
         s  = self._img_label.size()
         self._img_label.setPixmap(
             px.scaled(s, Qt.AspectRatioMode.KeepAspectRatio,
@@ -576,6 +602,8 @@ class TunerBar(QWidget):
         for t in tuners:
             tid = t["id"]
             detail = "" if tid.startswith("PICO-") else f"   ({tid})"
+            if t.get("busy"):
+                detail += "   (in use by another program)"
             self.combo.addItem(t["name"] + detail, tid)
         if not tuners:
             self.combo.addItem(error or "No tuners found")
@@ -622,7 +650,7 @@ class TunerBar(QWidget):
                 self.status.setText("   ·   ".join(x for x in parts if x))
             else:
                 self.status.setStyleSheet("color:#ff9800; font-size:20px;")
-                self.status.setText("Tuner not answering" if state == "disconnected" else "Searching for signal...")
+                self.status.setText("Tuner not answering. Is another program using it?" if state == "disconnected" else "Searching for signal...")
 
     def _tuner_finished(self):
         self._tuner_output()
@@ -908,9 +936,10 @@ class ReceiverPanel(QWidget):
 
     def grab_frames(self) -> list[tuple[np.ndarray, float]]:
         """All frames since the last call, as (grayscale array, perf_counter when displayed)."""
-        if not self._sink:
+        sink = self._sink       # may be released by the main thread while we are here
+        if not sink:
             return []
-        return [(cv2.cvtColor(f, cv2.COLOR_BGRA2GRAY), t) for f, t in self._sink.take()]
+        return [(cv2.cvtColor(f, cv2.COLOR_BGRA2GRAY), t) for f, t in sink.take()]
 
 
 # ── QO-100 spectrum ───────────────────────────────────────────────────────────
@@ -1382,8 +1411,13 @@ class MainWindow(QMainWindow):
         self._times     = deque(maxlen=MAX_HISTORY)     # when each latency was measured
         self._total     = 0
         self._decoded   = 0
-        self._reader    = MarkerReader()
         self._last_enc  = 0.0
+        self._lip       = None          # (seconds the sound is behind, perf_counter when measured)
+        self._overlay_value = None
+        self._overlay_at = 0.0
+        self._results   = queue.SimpleQueue()   # (generation, display time, encoded time) from the search thread
+        self._generation = 0                    # raised by every reset, so old results can be told apart
+        self._quit      = threading.Event()
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -1436,7 +1470,8 @@ class MainWindow(QMainWindow):
         self._audio.receiving = lambda: rx._sink is not None and rx._sink.latest() is not None
         # VLC only takes audio callbacks before it starts playing
         self._audio.switch.toggled.connect(self._lip_test_toggled)
-        self._audio.on_result = self._stats.show_lip_sync
+        self._audio.on_result = self._lip_result
+        self._gen.overlay = self._overlay
         col.addWidget(self._audio)
         col.addWidget(self._make_controls())
         self._rx.on_new_stream = self._reset
@@ -1445,12 +1480,15 @@ class MainWindow(QMainWindow):
         splitter.setSizes([geo.width() // 2, geo.width() // 2])
         root.addWidget(splitter, 1)
 
+        # Searching the barcode can take a long time. It must never hold up the clock on the left.
+        self._search = threading.Thread(target=self._search_loop, name="barcode search", daemon=True)
+        self._search.start()
         self._meas_timer = QTimer()
         self._meas_timer.timeout.connect(self._measure)
         self._meas_timer.start(1000 // CAPTURE_HZ)
 
     def _show_title(self):
-        self.setWindowTitle("LAGCAST - HB9IIU Latency Meter")
+        self.setWindowTitle(f"LAGCAST v{VERSION} - HB9IIU Latency Meter")
 
     def ask_callsign(self):
         global CALLSIGN
@@ -1531,13 +1569,34 @@ class MainWindow(QMainWindow):
         self._rx.reconnect_if_connected()
         self._keep_lip_sync = False
 
+    def _lip_result(self, offset):
+        self._lip = None if offset is None else (offset, time.perf_counter())
+        self._stats.show_lip_sync(offset)
+
+    def _overlay(self):
+        """What the viewers see in place of the explanation: the average of the last 10 s, refreshed every 3 s."""
+        now = time.perf_counter()
+        if not self._times or now - self._times[-1] > 8:        # not measuring: never show an old number
+            self._overlay_value = None
+            return None
+        if self._overlay_value is None or now - self._overlay_at >= 3:
+            self._overlay_at = now
+            recent = [v for t, v in zip(self._times, self._latencies) if now - t <= 10]
+            lip = None
+            if self._lip:       # the last lip sync result, until a retune or Reset, like the box on the right
+                lip = self._lip[0]
+            self._overlay_value = (sum(recent) / len(recent), lip) if recent else None
+        return self._overlay_value
+
     def _reset(self):
+        self._overlay_value = None      # the transmitted picture must not keep showing numbers from before
         if not getattr(self, "_keep_lip_sync", False):
-            self._stats.show_lip_sync(None)
+            self._lip_result(None)
         self._latencies.clear()
         self._times.clear()
         self._total = self._decoded = 0
         self._last_enc = 0.0
+        self._generation += 1
         self._rx.grab_frames()      # drop frames from before the reset
         self._audio.reset()
         self._stats.update(self._latencies, 0, 0)
@@ -1548,13 +1607,29 @@ class MainWindow(QMainWindow):
         self._rx.reconnect_if_connected()
         self._reset()
 
+    def _search_loop(self):
+        """Runs in its own thread: finds the barcode in the received frames."""
+        reader = MarkerReader()
+        while not self._quit.is_set():
+            generation = self._generation
+            frames = self._rx.grab_frames()
+            if not frames:
+                time.sleep(0.01)
+                continue
+            for frame, t_display in frames:
+                self._results.put((generation, t_display, reader.decode(frame)))
+
     def _measure(self):
-        frames = self._rx.grab_frames()
-        if not frames:
-            return
-        for frame, t_display in frames:
+        changed = False
+        while True:
+            try:
+                generation, t_display, t_enc = self._results.get_nowait()
+            except queue.Empty:
+                break
+            if generation != self._generation:      # from before the last reset
+                continue
+            changed = True
             self._total += 1
-            t_enc = self._reader.decode(frame)
             if t_enc < 0 or not 0 < t_display - t_enc < 60:
                 continue
             self._decoded += 1
@@ -1562,9 +1637,11 @@ class MainWindow(QMainWindow):
                 self._last_enc = t_enc
                 self._latencies.append(t_display - t_enc)
                 self._times.append(t_display)
-        self._stats.update(self._latencies, self._total, self._decoded)
+        if changed:
+            self._stats.update(self._latencies, self._total, self._decoded)
 
     def closeEvent(self, event):
+        self._quit.set()
         self._audio.stop()
         self._spectrum.stop()
         self._rx.tuners.stop()

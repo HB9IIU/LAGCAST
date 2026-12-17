@@ -7,6 +7,8 @@ from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QGridLayout, QHBoxLayout, QLabel,
                              QPushButton, QVBoxLayout, QWidget)
 
+VERSION = "1.0.0"
+
 SETTINGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
 
 
@@ -127,7 +129,7 @@ class HelpDialog(QDialog):
         head.addWidget(icon)
         title = QLabel("<span style='font-size:46px; font-weight:700; color:#ff9800'>LAGCAST</span>"
                        "<sup style='color:#ff9800'>TM</sup><br>"
-                       "<span style='font-size:23px; color:#999'>DATV Latency Meter  \u00b7  by HB9IIU</span>")
+                       f"<span style='font-size:23px; color:#999'>DATV Latency Meter  \u00b7  by HB9IIU  \u00b7  v{VERSION}</span>")
         head.addWidget(title, 1)
         col.addLayout(head)
 
