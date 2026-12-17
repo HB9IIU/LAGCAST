@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.idea/
+.claude/
+backups/
+dist_app/
+github_release/
+settings.json
+audio_calibration.json
+HANDOFF.md
+objective.txt
+*.pdb
+bin/
+obj/
