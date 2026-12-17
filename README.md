@@ -33,18 +33,6 @@ You need:
 4. Wait for the green *Measuring*
 5. For lip sync: mic on, speakers up, press *Start test* (and *Calibrate* the first time)
 
-## Running from source
-
-With 64-bit VLC 3 installed:
-
-```
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
-.venv\Scripts\python latency_lab.py
-```
-
-To build the portable exe: `pip install pyinstaller`, then `pwsh -File build_exe.ps1`.
-
 ## Credits and licence
 
 GNU GPL v3, see [LICENSE](LICENSE).
